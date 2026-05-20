@@ -340,6 +340,35 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ ok: true }));
     }
 
+    // GET/POST /downloadPath?path=/tmp/downloads[&target=xxx] - 设置下载目录
+    else if (pathname === '/downloadPath') {
+      let payload = {};
+      if (req.method === 'POST') {
+        try { payload = JSON.parse(await readBody(req) || '{}'); } catch { payload = {}; }
+      }
+      const downloadPath = payload.path || q.path;
+      if (!downloadPath) {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: '需要 path 参数' }));
+        return;
+      }
+
+      fs.mkdirSync(downloadPath, { recursive: true });
+      const params = {
+        behavior: payload.behavior || q.behavior || 'allow',
+        downloadPath,
+      };
+
+      try {
+        await sendCDP('Browser.setDownloadBehavior', params);
+      } catch (browserErr) {
+        if (!q.target && !payload.target) throw browserErr;
+        const sid = await ensureSession(payload.target || q.target);
+        await sendCDP('Page.setDownloadBehavior', params, sid);
+      }
+      res.end(JSON.stringify({ ok: true, downloadPath }));
+    }
+
     // GET /close?target=xxx - 关闭 tab
     else if (pathname === '/close') {
       const resp = await sendCDP('Target.closeTarget', { targetId: q.target });
@@ -457,6 +486,64 @@ const server = http.createServer(async (req, res) => {
         type: 'mouseReleased', x: coord.x, y: coord.y, button: 'left', clickCount: 1
       }, sid);
       res.end(JSON.stringify({ clicked: true, x: coord.x, y: coord.y, tag: coord.tag, text: coord.text }));
+    }
+
+    // GET/POST /mouse?target=xxx&x=100&y=100&type=click|move|down|up - 坐标级鼠标事件
+    else if (pathname === '/mouse' || pathname === '/clickXY') {
+      const sid = await ensureSession(q.target);
+      let payload = {};
+      if (req.method === 'POST') {
+        try { payload = JSON.parse(await readBody(req) || '{}'); } catch { payload = {}; }
+      }
+
+      const x = Number(payload.x ?? q.x);
+      const y = Number(payload.y ?? q.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: '需要有效的 x 和 y 参数' }));
+        return;
+      }
+
+      const button = payload.button || q.button || 'left';
+      const clickCount = parseInt(payload.clickCount || q.clickCount || '1', 10);
+      const rawType = String(payload.type || q.type || (pathname === '/clickXY' ? 'click' : 'click')).toLowerCase();
+      const typeMap = {
+        move: 'mouseMoved',
+        moved: 'mouseMoved',
+        down: 'mousePressed',
+        press: 'mousePressed',
+        pressed: 'mousePressed',
+        up: 'mouseReleased',
+        release: 'mouseReleased',
+        released: 'mouseReleased',
+      };
+
+      const dispatch = async (type, extra = {}) => {
+        await sendCDP('Input.dispatchMouseEvent', {
+          type,
+          x,
+          y,
+          button: type === 'mouseMoved' ? 'none' : button,
+          clickCount,
+          ...extra,
+        }, sid);
+      };
+
+      if (rawType === 'click' || rawType === 'tap') {
+        await dispatch('mouseMoved', { button: 'none', clickCount: 0 });
+        await dispatch('mousePressed');
+        await dispatch('mouseReleased');
+      } else {
+        const cdpType = typeMap[rawType];
+        if (!cdpType) {
+          res.statusCode = 400;
+          res.end(JSON.stringify({ error: 'type 只支持 click/move/down/up' }));
+          return;
+        }
+        await dispatch(cdpType);
+      }
+
+      res.end(JSON.stringify({ ok: true, x, y, type: rawType, button, clickCount }));
     }
 
     // GET/POST /key?target=xxx&key=a&modifiers=meta — CDP 键盘事件
@@ -648,6 +735,9 @@ const server = http.createServer(async (req, res) => {
           '/info?target=': 'GET - 页面标题/URL/状态',
           '/eval?target=': 'POST body=JS表达式 - 执行 JS',
           '/click?target=': 'POST body=CSS选择器 - 点击元素',
+          '/clickXY?target=&x=&y=': 'GET/POST - 坐标级真实鼠标点击',
+          '/mouse?target=&x=&y=&type=': 'GET/POST - 坐标级鼠标事件（click/move/down/up）',
+          '/downloadPath?path=': 'GET/POST - 设置浏览器下载目录',
           '/key?target=&key=&modifiers=': 'GET/POST - 发送键盘事件',
           '/scroll?target=&y=&direction=': 'GET - 滚动页面',
           '/wheel?target=&deltaY=': 'GET/POST - 真实鼠标滚轮事件（触发虚拟滚动）',
