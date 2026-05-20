@@ -345,9 +345,9 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify(pages, null, 2));
     }
 
-    // POST /new (body=URL) - 创建新后台 tab
+    // POST /new (body=URL) - 创建新 tab；兼容旧版 GET /new?url=xxx
     else if (pathname === '/new') {
-      if (req.method !== 'POST') {
+      if (req.method !== 'POST' && req.method !== 'GET') {
         res.statusCode = 400;
         res.end(JSON.stringify({
           error: 'v2.5.3 起 /new 改为 POST 传 URL（避免目标 URL 含 query 时被错误切分）',
@@ -356,21 +356,67 @@ const server = http.createServer(async (req, res) => {
         }));
         return;
       }
-      const body = (await readBody(req)).trim();
+      const body = req.method === 'POST' ? (await readBody(req)).trim() : '';
       const targetUrl = body || 'about:blank';
-      const resp = await sendCDP('Target.createTarget', { url: targetUrl, background: true });
+      const legacyUrl = q.url || '';
+      const finalUrl = body || legacyUrl || targetUrl;
+      const foreground = q.foreground === 'true' || q.foreground === '1' || q.background === 'false' || q.background === '0';
+      const resp = await sendCDP('Target.createTarget', { url: finalUrl, background: !foreground });
       const targetId = resp.result.targetId;
       managedTabs.set(targetId, { lastAccessed: Date.now() });
+      if (foreground) {
+        await sendCDP('Target.activateTarget', { targetId });
+      }
 
       // 等待页面加载
-      if (targetUrl !== 'about:blank') {
+      if (finalUrl !== 'about:blank') {
         try {
           const sid = await ensureSession(targetId);
+          if (foreground) {
+            await sendCDP('Page.bringToFront', {}, sid).catch(() => {});
+          }
           await waitForLoad(sid);
         } catch { /* 非致命，继续 */ }
       }
 
-      res.end(JSON.stringify({ targetId }));
+      res.end(JSON.stringify({ targetId, foreground }));
+    }
+
+    // GET /activate?target=xxx - 激活 tab
+    else if (pathname === '/activate') {
+      await sendCDP('Target.activateTarget', { targetId: q.target });
+      const sid = await ensureSession(q.target);
+      await sendCDP('Page.bringToFront', {}, sid).catch(() => {});
+      res.end(JSON.stringify({ ok: true }));
+    }
+
+    // GET/POST /downloadPath?path=/tmp/downloads[&target=xxx] - 设置下载目录
+    else if (pathname === '/downloadPath') {
+      let payload = {};
+      if (req.method === 'POST') {
+        try { payload = JSON.parse(await readBody(req) || '{}'); } catch { payload = {}; }
+      }
+      const downloadPath = payload.path || q.path;
+      if (!downloadPath) {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: '需要 path 参数' }));
+        return;
+      }
+
+      fs.mkdirSync(downloadPath, { recursive: true });
+      const params = {
+        behavior: payload.behavior || q.behavior || 'allow',
+        downloadPath,
+      };
+
+      try {
+        await sendCDP('Browser.setDownloadBehavior', params);
+      } catch (browserErr) {
+        if (!q.target && !payload.target) throw browserErr;
+        const sid = await ensureSession(payload.target || q.target);
+        await sendCDP('Page.setDownloadBehavior', params, sid);
+      }
+      res.end(JSON.stringify({ ok: true, downloadPath }));
     }
 
     // GET /close?target=xxx - 关闭 tab
@@ -503,6 +549,118 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ clicked: true, x: coord.x, y: coord.y, tag: coord.tag, text: coord.text }));
     }
 
+    // GET/POST /mouse?target=xxx&x=100&y=100&type=click|move|down|up - 坐标级鼠标事件
+    else if (pathname === '/mouse' || pathname === '/clickXY') {
+      const sid = await ensureSession(q.target);
+      let payload = {};
+      if (req.method === 'POST') {
+        try { payload = JSON.parse(await readBody(req) || '{}'); } catch { payload = {}; }
+      }
+
+      const x = Number(payload.x ?? q.x);
+      const y = Number(payload.y ?? q.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: '需要有效的 x 和 y 参数' }));
+        return;
+      }
+
+      const button = payload.button || q.button || 'left';
+      const clickCount = parseInt(payload.clickCount || q.clickCount || '1', 10);
+      const rawType = String(payload.type || q.type || (pathname === '/clickXY' ? 'click' : 'click')).toLowerCase();
+      const typeMap = {
+        move: 'mouseMoved',
+        moved: 'mouseMoved',
+        down: 'mousePressed',
+        press: 'mousePressed',
+        pressed: 'mousePressed',
+        up: 'mouseReleased',
+        release: 'mouseReleased',
+        released: 'mouseReleased',
+      };
+
+      const dispatch = async (type, extra = {}) => {
+        await sendCDP('Input.dispatchMouseEvent', {
+          type,
+          x,
+          y,
+          button: type === 'mouseMoved' ? 'none' : button,
+          clickCount,
+          ...extra,
+        }, sid);
+      };
+
+      if (rawType === 'click' || rawType === 'tap') {
+        await dispatch('mouseMoved', { button: 'none', clickCount: 0 });
+        await dispatch('mousePressed');
+        await dispatch('mouseReleased');
+      } else {
+        const cdpType = typeMap[rawType];
+        if (!cdpType) {
+          res.statusCode = 400;
+          res.end(JSON.stringify({ error: 'type 只支持 click/move/down/up' }));
+          return;
+        }
+        await dispatch(cdpType);
+      }
+
+      res.end(JSON.stringify({ ok: true, x, y, type: rawType, button, clickCount }));
+    }
+
+    // GET/POST /key?target=xxx&key=a&modifiers=meta — CDP 键盘事件
+    else if (pathname === '/key') {
+      const sid = await ensureSession(q.target);
+      let payload = {};
+      if (req.method === 'POST') {
+        try { payload = JSON.parse(await readBody(req) || '{}'); } catch { payload = {}; }
+      }
+      const rawKey = String(payload.key || q.key || '').trim();
+      if (!rawKey) {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: '需要 key 参数' }));
+        return;
+      }
+      const rawModifiers = String(payload.modifiers || q.modifiers || '')
+        .split(/[,+\s]+/)
+        .map(s => s.trim().toLowerCase())
+        .filter(Boolean);
+      let modifiers = 0;
+      if (rawModifiers.some(m => m === 'alt' || m === 'option')) modifiers |= 1;
+      if (rawModifiers.some(m => m === 'ctrl' || m === 'control')) modifiers |= 2;
+      if (rawModifiers.some(m => m === 'meta' || m === 'cmd' || m === 'command')) modifiers |= 4;
+      if (rawModifiers.some(m => m === 'shift')) modifiers |= 8;
+
+      const lower = rawKey.toLowerCase();
+      const special = {
+        enter: { key: 'Enter', code: 'Enter', keyCode: 13 },
+        escape: { key: 'Escape', code: 'Escape', keyCode: 27 },
+        tab: { key: 'Tab', code: 'Tab', keyCode: 9 },
+        backspace: { key: 'Backspace', code: 'Backspace', keyCode: 8 },
+        delete: { key: 'Delete', code: 'Delete', keyCode: 46 },
+        arrowup: { key: 'ArrowUp', code: 'ArrowUp', keyCode: 38 },
+        arrowdown: { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40 },
+        arrowleft: { key: 'ArrowLeft', code: 'ArrowLeft', keyCode: 37 },
+        arrowright: { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39 },
+      };
+      const def = special[lower] || (
+        lower.length === 1
+          ? { key: lower, code: /^[a-z]$/.test(lower) ? `Key${lower.toUpperCase()}` : lower, keyCode: lower.toUpperCase().charCodeAt(0) }
+          : { key: rawKey, code: rawKey, keyCode: rawKey.toUpperCase().charCodeAt(0) || 0 }
+      );
+
+      for (const type of ['keyDown', 'keyUp']) {
+        await sendCDP('Input.dispatchKeyEvent', {
+          type,
+          key: def.key,
+          code: def.code,
+          windowsVirtualKeyCode: def.keyCode,
+          nativeVirtualKeyCode: def.keyCode,
+          modifiers,
+        }, sid);
+      }
+      res.end(JSON.stringify({ ok: true, key: def.key, code: def.code, modifiers }));
+    }
+
     // POST /setFiles?target=xxx — 给 file input 设置本地文件（绕过文件对话框）
     // body: JSON { "selector": "input[type=file]", "files": ["/path/to/file1.png", "/path/to/file2.png"] }
     else if (pathname === '/setFiles') {
@@ -557,6 +715,40 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ value: resp.result?.result?.value }));
     }
 
+    // POST /wheel?target=xxx — CDP 浏览器级真实鼠标滚轮事件（触发虚拟滚动渲染）
+    // body: JSON { "deltaY": 300, "x": 400, "y": 300 } 或 GET /wheel?target=xxx&deltaY=300
+    else if (pathname === '/wheel') {
+      const sid = await ensureSession(q.target);
+      let deltaY, mouseX, mouseY;
+      if (req.method === 'POST') {
+        const body = JSON.parse(await readBody(req) || '{}');
+        deltaY = body.deltaY || 300;
+        mouseX = body.x || 400;
+        mouseY = body.y || 300;
+      } else {
+        deltaY = parseInt(q.deltaY || '300');
+        mouseX = parseInt(q.x || '400');
+        mouseY = parseInt(q.y || '300');
+      }
+      try {
+        await sendCDP('Input.dispatchMouseEvent', {
+          type: 'mouseWheel', x: mouseX, y: mouseY, deltaX: 0, deltaY,
+        }, sid);
+      } catch (e) {
+        const key = deltaY > 0 ? 'PageDown' : 'PageUp';
+        const code = deltaY > 0 ? 'PageDown' : 'PageUp';
+        const windowsVirtualKeyCode = deltaY > 0 ? 0x22 : 0x21;
+        await sendCDP('Input.dispatchKeyEvent', {
+          type: 'keyDown', key, code, windowsVirtualKeyCode,
+        }, sid);
+        await sendCDP('Input.dispatchKeyEvent', {
+          type: 'keyUp', key, code, windowsVirtualKeyCode,
+        }, sid);
+      }
+      await new Promise(r => setTimeout(r, 300));
+      res.end(JSON.stringify({ value: `wheeled deltaY=${deltaY} at (${mouseX},${mouseY})` }));
+    }
+
     // GET /screenshot?target=xxx&file=/tmp/x.png - 截图
     else if (pathname === '/screenshot') {
       const sid = await ensureSession(q.target);
@@ -591,14 +783,20 @@ const server = http.createServer(async (req, res) => {
         endpoints: {
           '/health': 'GET - 健康检查',
           '/targets': 'GET - 列出所有页面 tab',
-          '/new': 'POST body=URL - 创建新后台 tab（自动等待加载）',
+          '/new': 'POST body=URL - 创建新 tab（默认后台；background=false 时前台，自动等待加载）',
+          '/activate?target=': 'GET - 激活 tab',
+          '/downloadPath?path=': 'GET/POST - 设置浏览器下载目录',
           '/close?target=': 'GET - 关闭 tab',
           '/navigate?target=': 'POST body=URL - 导航（自动等待加载）',
           '/back?target=': 'GET - 后退',
           '/info?target=': 'GET - 页面标题/URL/状态',
           '/eval?target=': 'POST body=JS表达式 - 执行 JS',
           '/click?target=': 'POST body=CSS选择器 - 点击元素',
+          '/clickXY?target=&x=&y=': 'GET/POST - 坐标级真实鼠标点击',
+          '/mouse?target=&x=&y=&type=': 'GET/POST - 坐标级鼠标事件（click/move/down/up）',
+          '/key?target=&key=&modifiers=': 'GET/POST - 发送键盘事件',
           '/scroll?target=&y=&direction=': 'GET - 滚动页面',
+          '/wheel?target=&deltaY=': 'GET/POST - 真实鼠标滚轮事件（触发虚拟滚动）',
           '/screenshot?target=&file=': 'GET - 截图',
         },
       }));
