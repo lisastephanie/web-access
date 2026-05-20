@@ -109,9 +109,37 @@ function getWebSocketUrl(port, wsPath) {
 // --- WebSocket 连接管理 ---
 let chromePort = null;
 let chromeWsPath = null;
+let reconnectTimer = null;
+let isReconnecting = false;
+
+const RECONNECT_INTERVAL = 5000; // 重连间隔 5 秒
+
+function scheduleReconnect() {
+  if (reconnectTimer || isReconnecting) return;
+  console.log(`[CDP Proxy] ${RECONNECT_INTERVAL / 1000} 秒后自动重连...`);
+  reconnectTimer = setTimeout(async () => {
+    reconnectTimer = null;
+    isReconnecting = true;
+    try {
+      await connect();
+      console.log('[CDP Proxy] 自动重连成功');
+    } catch (e) {
+      console.error('[CDP Proxy] 自动重连失败:', e.message);
+      scheduleReconnect(); // 继续重试
+    } finally {
+      isReconnecting = false;
+    }
+  }, RECONNECT_INTERVAL);
+}
 
 async function connect() {
   if (ws && (ws.readyState === WS.OPEN || ws.readyState === 1)) return;
+
+  // 清除可能的重连定时器
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
 
   if (!chromePort) {
     const discovered = await discoverChromePort();
@@ -142,14 +170,18 @@ async function connect() {
       cleanup();
       const msg = e.message || e.error?.message || '连接失败';
       console.error('[CDP Proxy] 连接错误:', msg);
+      // 连接失败时重置端口，下次可能端口变了
+      chromePort = null;
+      chromeWsPath = null;
       reject(new Error(msg));
     };
     const onClose = () => {
-      console.log('[CDP Proxy] 连接断开');
+      console.log('[CDP Proxy] 连接断开，将自动重连');
       ws = null;
-      chromePort = null; // 重置端口缓存，下次连接重新发现
-      chromeWsPath = null;
       sessions.clear();
+      // 保留 chromePort/chromeWsPath，重连时不需要重新发现
+      // 启动自动重连
+      scheduleReconnect();
     };
     const onMessage = (evt) => {
       const data = typeof evt === 'string' ? evt : (evt.data || evt);
@@ -276,21 +308,36 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify(pages, null, 2));
     }
 
-    // GET /new?url=xxx - 创建新后台 tab
+    // GET /new?url=xxx - 创建新 tab，默认后台；background=false 或 foreground=true 时创建前台 tab
     else if (pathname === '/new') {
       const targetUrl = q.url || 'about:blank';
-      const resp = await sendCDP('Target.createTarget', { url: targetUrl, background: true });
+      const foreground = q.foreground === 'true' || q.foreground === '1' || q.background === 'false' || q.background === '0';
+      const resp = await sendCDP('Target.createTarget', { url: targetUrl, background: !foreground });
       const targetId = resp.result.targetId;
+      if (foreground) {
+        await sendCDP('Target.activateTarget', { targetId });
+      }
 
       // 等待页面加载
       if (targetUrl !== 'about:blank') {
         try {
           const sid = await ensureSession(targetId);
+          if (foreground) {
+            await sendCDP('Page.bringToFront', {}, sid).catch(() => {});
+          }
           await waitForLoad(sid);
         } catch { /* 非致命，继续 */ }
       }
 
-      res.end(JSON.stringify({ targetId }));
+      res.end(JSON.stringify({ targetId, foreground }));
+    }
+
+    // GET /activate?target=xxx - 激活 tab
+    else if (pathname === '/activate') {
+      await sendCDP('Target.activateTarget', { targetId: q.target });
+      const sid = await ensureSession(q.target);
+      await sendCDP('Page.bringToFront', {}, sid).catch(() => {});
+      res.end(JSON.stringify({ ok: true }));
     }
 
     // GET /close?target=xxx - 关闭 tab
@@ -412,6 +459,60 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ clicked: true, x: coord.x, y: coord.y, tag: coord.tag, text: coord.text }));
     }
 
+    // GET/POST /key?target=xxx&key=a&modifiers=meta — CDP 键盘事件
+    else if (pathname === '/key') {
+      const sid = await ensureSession(q.target);
+      let payload = {};
+      if (req.method === 'POST') {
+        try { payload = JSON.parse(await readBody(req) || '{}'); } catch { payload = {}; }
+      }
+      const rawKey = String(payload.key || q.key || '').trim();
+      if (!rawKey) {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: '需要 key 参数' }));
+        return;
+      }
+      const rawModifiers = String(payload.modifiers || q.modifiers || '')
+        .split(/[,+\s]+/)
+        .map(s => s.trim().toLowerCase())
+        .filter(Boolean);
+      let modifiers = 0;
+      if (rawModifiers.some(m => m === 'alt' || m === 'option')) modifiers |= 1;
+      if (rawModifiers.some(m => m === 'ctrl' || m === 'control')) modifiers |= 2;
+      if (rawModifiers.some(m => m === 'meta' || m === 'cmd' || m === 'command')) modifiers |= 4;
+      if (rawModifiers.some(m => m === 'shift')) modifiers |= 8;
+
+      const lower = rawKey.toLowerCase();
+      const special = {
+        enter: { key: 'Enter', code: 'Enter', keyCode: 13 },
+        escape: { key: 'Escape', code: 'Escape', keyCode: 27 },
+        tab: { key: 'Tab', code: 'Tab', keyCode: 9 },
+        backspace: { key: 'Backspace', code: 'Backspace', keyCode: 8 },
+        delete: { key: 'Delete', code: 'Delete', keyCode: 46 },
+        arrowup: { key: 'ArrowUp', code: 'ArrowUp', keyCode: 38 },
+        arrowdown: { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40 },
+        arrowleft: { key: 'ArrowLeft', code: 'ArrowLeft', keyCode: 37 },
+        arrowright: { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39 },
+      };
+      const def = special[lower] || (
+        lower.length === 1
+          ? { key: lower, code: /^[a-z]$/.test(lower) ? `Key${lower.toUpperCase()}` : lower, keyCode: lower.toUpperCase().charCodeAt(0) }
+          : { key: rawKey, code: rawKey, keyCode: rawKey.toUpperCase().charCodeAt(0) || 0 }
+      );
+
+      for (const type of ['keyDown', 'keyUp']) {
+        await sendCDP('Input.dispatchKeyEvent', {
+          type,
+          key: def.key,
+          code: def.code,
+          windowsVirtualKeyCode: def.keyCode,
+          nativeVirtualKeyCode: def.keyCode,
+          modifiers,
+        }, sid);
+      }
+      res.end(JSON.stringify({ ok: true, key: def.key, code: def.code, modifiers }));
+    }
+
     // POST /setFiles?target=xxx — 给 file input 设置本地文件（绕过文件对话框）
     // body: JSON { "selector": "input[type=file]", "files": ["/path/to/file1.png", "/path/to/file2.png"] }
     else if (pathname === '/setFiles') {
@@ -466,6 +567,45 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ value: resp.result?.result?.value }));
     }
 
+    // POST /wheel?target=xxx — CDP 浏览器级真实鼠标滚轮事件（触发虚拟滚动渲染）
+    // body: JSON { "deltaY": 300, "x": 400, "y": 300 } 或 GET /wheel?target=xxx&deltaY=300
+    else if (pathname === '/wheel') {
+      const sid = await ensureSession(q.target);
+      let deltaY, mouseX, mouseY;
+      if (req.method === 'POST') {
+        const body = JSON.parse(await readBody(req) || '{}');
+        deltaY = body.deltaY || 300;
+        mouseX = body.x || 400;
+        mouseY = body.y || 300;
+      } else {
+        deltaY = parseInt(q.deltaY || '300');
+        mouseX = parseInt(q.x || '400');
+        mouseY = parseInt(q.y || '300');
+      }
+      // 发送滚轮事件
+      // 方式1: mouseWheel（部分Chrome版本可能不支持）
+      // 方式2: 模拟Page Down/Up键盘事件作为fallback
+      try {
+        await sendCDP('Input.dispatchMouseEvent', {
+          type: 'mouseWheel', x: mouseX, y: mouseY, deltaX: 0, deltaY,
+        }, sid);
+      } catch (e) {
+        // mouseWheel不支持时，用键盘Page Down/Up模拟
+        const key = deltaY > 0 ? 'PageDown' : 'PageUp';
+        const keyCode = deltaY > 0 ? 'PageDown' : 'PageUp';
+        const windowsVirtualKeyCode = deltaY > 0 ? 0x22 : 0x21;
+        await sendCDP('Input.dispatchKeyEvent', {
+          type: 'keyDown', key, code: keyCode, windowsVirtualKeyCode,
+        }, sid);
+        await sendCDP('Input.dispatchKeyEvent', {
+          type: 'keyUp', key, code: keyCode, windowsVirtualKeyCode,
+        }, sid);
+      }
+      // 等待虚拟滚动渲染
+      await new Promise(r => setTimeout(r, 300));
+      res.end(JSON.stringify({ value: `wheeled deltaY=${deltaY} at (${mouseX},${mouseY})` }));
+    }
+
     // GET /screenshot?target=xxx&file=/tmp/x.png - 截图
     else if (pathname === '/screenshot') {
       const sid = await ensureSession(q.target);
@@ -500,14 +640,17 @@ const server = http.createServer(async (req, res) => {
         endpoints: {
           '/health': 'GET - 健康检查',
           '/targets': 'GET - 列出所有页面 tab',
-          '/new?url=': 'GET - 创建新后台 tab（自动等待加载）',
+          '/new?url=': 'GET - 创建新 tab（默认后台；background=false 时前台，自动等待加载）',
+          '/activate?target=': 'GET - 激活 tab',
           '/close?target=': 'GET - 关闭 tab',
           '/navigate?target=&url=': 'GET - 导航（自动等待加载）',
           '/back?target=': 'GET - 后退',
           '/info?target=': 'GET - 页面标题/URL/状态',
           '/eval?target=': 'POST body=JS表达式 - 执行 JS',
           '/click?target=': 'POST body=CSS选择器 - 点击元素',
+          '/key?target=&key=&modifiers=': 'GET/POST - 发送键盘事件',
           '/scroll?target=&y=&direction=': 'GET - 滚动页面',
+          '/wheel?target=&deltaY=': 'GET/POST - 真实鼠标滚轮事件（触发虚拟滚动）',
           '/screenshot?target=&file=': 'GET - 截图',
         },
       }));
